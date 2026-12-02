@@ -1,9 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef } from 'react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Download, FileUp, Loader2, RotateCcw } from 'lucide-react';
 import { simpanBerkas } from '@/lib/ujianPeserta';
 import { berkasBarisGagal, imporNilai, pesanGalatUnggah, validasiBerkasNilai } from '@/lib/ujianNilai';
+import { StatusUnggah, useUnggahBerbatas } from '@/components/ujian/nilai/UnggahBerbatas';
 
 /**
  * Alur unggah ulang bagian gagal: (1) unduh daftar baris gagal sebagai acuan perbaikan, (2) perbaiki baris itu di berkas
@@ -12,7 +13,7 @@ import { berkasBarisGagal, imporNilai, pesanGalatUnggah, validasiBerkasNilai } f
  */
 export default function UnggahUlangGagal({ ujianId, log, onMulai }) {
   const masukan = useRef(null);
-  const [proses, setProses] = useState(false);
+  const { proses, detik, jalankan, batal } = useUnggahBerbatas();
   if (!log?.gagal) return null;
 
   const unduhDaftar = async () => simpanBerkas(await berkasBarisGagal(log), `baris_gagal_${log.berkas || 'impor'}`.replace(/\.xlsx$/i, '') + '.xlsx');
@@ -20,16 +21,16 @@ export default function UnggahUlangGagal({ ujianId, log, onMulai }) {
   const unggah = async (file) => {
     const galat = validasiBerkasNilai(file);
     if (galat) { toast.error(galat); return; }
-    setProses(true);
-    try {
-      const h = await imporNilai(ujianId, { berkas: file, mapelId: log.mapel_id, mapelNama: log.mapel_nama, jenjang: log.jenjang, ulangDari: log.id });
-      toast.success(`Berkas perbaikan diunggah — memproses ulang ${log.mapel_nama} kelas ${log.jenjang}${h.tiruan ? ' (contoh)' : ''}`);
-      onMulai?.(h.log_id);
-    } catch (e) {
-      toast.error(pesanGalatUnggah(e, 'Gagal mengunggah berkas perbaikan.'), { duration: 10000 });
-    } finally {
-      setProses(false);
-    }
+    await jalankan(async (signal) => {
+      try {
+        const h = await imporNilai(ujianId, { berkas: file, mapelId: log.mapel_id, mapelNama: log.mapel_nama, jenjang: log.jenjang, ulangDari: log.id, signal });
+        toast.success(`Berkas perbaikan diunggah — memproses ulang ${log.mapel_nama} kelas ${log.jenjang}${h.tiruan ? ' (contoh)' : ''}`);
+        onMulai?.(h.log_id);
+      } catch (e) {
+        if (e?.code === 'ERR_CANCELED') { toast.info('Unggahan dibatalkan.'); return; }
+        toast.error(pesanGalatUnggah(e, 'Gagal mengunggah berkas perbaikan.'), { duration: 10000 });
+      }
+    });
   };
 
   return (
@@ -49,6 +50,7 @@ export default function UnggahUlangGagal({ ujianId, log, onMulai }) {
         </Button>
         <input ref={masukan} type="file" accept=".xlsx" className="hidden" onChange={(e) => { unggah(e.target.files?.[0]); e.target.value = ''; }} data-testid="input-unggah-ulang" />
       </div>
+      {proses && <StatusUnggah detik={detik} onBatal={batal} testid="status-unggah-ulang" />}
     </section>
   );
 }

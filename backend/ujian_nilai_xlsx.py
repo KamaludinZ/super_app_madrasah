@@ -20,6 +20,7 @@ JENIS_META = 'template_nilai_uas'
 SHEET_META = '_meta'
 MAKS_BERKAS = 5 * 1024 * 1024
 MAKS_BARIS_IMPOR = 3000
+KOSONG_BERHENTI = 200  # baris kosong berturut-turut -> sisa sheet dianggap kosong
 _KOLOM_DIKENAL = {'id siswa': 'siswa_id', 'nis': 'nis', 'nama': 'nama', 'nilai uas': 'nilai'}
 
 
@@ -59,11 +60,18 @@ def _baca_sheet(ws) -> Optional[List[Dict[str, Any]]]:
             break
     if baris_header is None:
         return None
-    hasil = []
-    for r, baris in enumerate(ws.iter_rows(min_row=baris_header + 1, values_only=True), start=baris_header + 1):
+    hasil, kosong_beruntun = [], 0
+    # Batas baris dibaca: berkas yang diformat sampai ribuan/jutaan baris kosong (mis. diedit di HP/WPS) tidak boleh
+    # membuat pembacaan berjalan sangat lama. Pembacaan berhenti setelah KOSONG_BERHENTI baris kosong berturut-turut.
+    akhir = min(ws.max_row or baris_header, baris_header + MAKS_BARIS_IMPOR + KOSONG_BERHENTI)
+    for r, baris in enumerate(ws.iter_rows(min_row=baris_header + 1, max_row=akhir, values_only=True), start=baris_header + 1):
         isi = {k: (baris[i] if baris and i < len(baris) else None) for k, i in peta.items()}
         if not any(_teks(isi.get(k)) for k in ('siswa_id', 'nis', 'nama')) and not _teks(isi.get('nilai')):
+            kosong_beruntun += 1
+            if kosong_beruntun >= KOSONG_BERHENTI:
+                break
             continue
+        kosong_beruntun = 0
         hasil.append({'baris': r, 'siswa_id': _teks(isi.get('siswa_id')), 'nis': _teks(isi.get('nis')),
                       'nama': _teks(isi.get('nama')), 'nilai': isi.get('nilai')})
     return hasil

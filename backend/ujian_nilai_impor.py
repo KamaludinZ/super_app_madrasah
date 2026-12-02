@@ -43,6 +43,15 @@ class _GagalSimpanBeruntun(Exception):
         self.asal = asal
 
 
+class _Dihentikan(Exception):
+    """Log impor tidak lagi berstatus 'proses' (dihentikan manual oleh panitia/admin atau ditandai macet): job berhenti
+    tanpa menimpa status yang sudah ditetapkan."""
+
+
+BATAS_BACA_DETIK = 180   # membaca berkas lebih lama dari ini -> impor dihentikan dengan pesan jelas
+DETAK_BACA_DETIK = 15    # selama membaca berkas, `diperbarui` diperbarui berkala agar tidak dianggap macet
+
+
 def lokasi_teks(posisi: Optional[Dict[str, Any]]) -> str:
     """' (sheet 7B, baris 12 — Ahmad)' dari gagal_di, atau '' bila belum sampai ke baris."""
     p = posisi or {}
@@ -56,7 +65,8 @@ def lokasi_teks(posisi: Optional[Dict[str, Any]]) -> str:
 async def _tutup_gagal(db, log_id: str, pesan: str, posisi: Optional[Dict[str, Any]] = None, teknis: Optional[str] = None,
                        tambahan: Optional[Dict[str, Any]] = None) -> None:
     waktu = sekarang_wib().isoformat()
-    await db[KOLEKSI_IMPOR_LOG].update_one({'id': log_id}, {'$set': {
+    # Hanya log yang masih 'proses': status yang sudah ditetapkan (mis. dihentikan manual) tidak ditimpa.
+    await db[KOLEKSI_IMPOR_LOG].update_one({'id': log_id, 'status': 'proses'}, {'$set': {
         **(tambahan or {}), 'status': 'gagal', 'pesan': pesan, 'selesai_pada': waktu, 'diperbarui': waktu, 'sheet_aktif': None,
         'galat_teknis': teknis, 'gagal_di': dict(posisi) if posisi else None}})
 
@@ -109,6 +119,8 @@ async def jalankan_impor(db, log_id: str, isi: bytes, konteks: Dict[str, Any]) -
     keadaan: Dict[str, Any] = {'posisi': {'tahap': 'diterima', 'sheet': None, 'baris': None, 'nama': None}, 'hasil': {}}
     try:
         await _proses(db, log_id, isi, konteks, keadaan)
+    except _Dihentikan:
+        logger.info('Impor nilai UAS %s berhenti: log sudah tidak berstatus proses (dihentikan/macet)', log_id)
     except Exception as e:  # jaring pengaman job latar belakang: penyebab dicatat agar terlihat di Monitoring Impor
         asal = e.asal if isinstance(e, _GagalSimpanBeruntun) else e
         logger.exception('Impor nilai UAS %s gagal pada %s', log_id, keadaan['posisi'])
@@ -132,13 +144,32 @@ async def _proses(db, log_id: str, isi: bytes, k: Dict[str, Any], keadaan: Dict[
     log = db[KOLEKSI_IMPOR_LOG]
     posisi = keadaan['posisi']
 
+    async def perbarui(ubah: Dict[str, Any]) -> None:
+        """Tulis progres hanya selama log masih 'proses'; bila sudah dihentikan/ditandai macet, job berhenti."""
+        hasil = await log.update_one({'id': log_id, 'status': 'proses'}, {'$set': {**ubah, 'diperbarui': sekarang_wib().isoformat()}})
+        if not getattr(hasil, 'matched_count', 1):
+            raise _Dihentikan()
+
     async def ke_tahap(tahap: str, **ubah) -> None:
         posisi.update(tahap=tahap, sheet=None, baris=None, nama=None)
-        await log.update_one({'id': log_id}, {'$set': {**ubah, 'tahap': tahap, 'diperbarui': sekarang_wib().isoformat()}})
+        await perbarui({**ubah, 'tahap': tahap})
 
     await ke_tahap('membaca')
+    baca = asyncio.ensure_future(asyncio.to_thread(baca_berkas_nilai, isi))
+    mulai = asyncio.get_running_loop().time()
+    while not baca.done():
+        await asyncio.wait({baca}, timeout=DETAK_BACA_DETIK)
+        if baca.done():
+            break
+        if asyncio.get_running_loop().time() - mulai > BATAS_BACA_DETIK:
+            baca.cancel()
+            await _tutup_gagal(db, log_id, f'Berkas terlalu lama dibaca (lebih dari {BATAS_BACA_DETIK // 60} menit). Kemungkinan berkas '
+                               'berisi format/baris kosong sangat banyak atau rusak. Unduh template baru, salin nilainya, lalu unggah lagi.',
+                               posisi)
+            return
+        await perbarui({'tahap': 'membaca'})  # detak: job masih hidup
     try:
-        meta, sheets = await asyncio.to_thread(baca_berkas_nilai, isi)
+        meta, sheets = baca.result()
     except GalatBerkas as e:
         await _tutup_gagal(db, log_id, str(e), posisi)
         return
@@ -166,7 +197,7 @@ async def _proses(db, log_id: str, isi: bytes, k: Dict[str, Any], keadaan: Dict[
     total = sum(ps['total'] for ps in per_sheet)
     ada = {kunci_kelas(s['sheet']) for s in sheets}
     tanpa_sheet = [c['name'] for c in k['kelas'] if kunci_kelas(c['name']) not in ada]
-    await log.update_one({'id': log_id}, {'$set': {'total_baris': total, 'per_sheet': per_sheet, 'kelas_tanpa_sheet': tanpa_sheet}})
+    await perbarui({'total_baris': total, 'per_sheet': per_sheet, 'kelas_tanpa_sheet': tanpa_sheet})
 
     lama = {d['siswa_id']: d.get('nilai') for d in await db[KOLEKSI_NILAI].find(
         {'ujian_id': k['ujian_id'], 'mapel_id': k['mapel_id'], 'kelas_id': {'$in': [c['id'] for c in k['kelas']]}},
@@ -188,8 +219,7 @@ async def _proses(db, log_id: str, isi: bytes, k: Dict[str, Any], keadaan: Dict[
                                  'jenis': jenis, 'pesan': pesan})
 
     async def simpan_progres(sheet_aktif=None):
-        await log.update_one({'id': log_id}, {'$set': {**hitung, 'per_sheet': per_sheet, 'sheet_aktif': sheet_aktif, 'galat': daftar_galat,
-                                                       'tahap': 'menyimpan', 'diperbarui': sekarang_wib().isoformat()}})
+        await perbarui({**hitung, 'per_sheet': per_sheet, 'sheet_aktif': sheet_aktif, 'galat': daftar_galat, 'tahap': 'menyimpan'})
 
     for ps, s in zip(per_sheet, sheets):
         posisi.update(tahap='menyimpan', sheet=s['sheet'], baris=None, nama=None)
@@ -253,7 +283,7 @@ async def _proses(db, log_id: str, isi: bytes, k: Dict[str, Any], keadaan: Dict[
     else:
         pesan = ''
     waktu = sekarang_wib().isoformat()
-    await log.update_one({'id': log_id}, {'$set': {
+    await log.update_one({'id': log_id, 'status': 'proses'}, {'$set': {
         **hitung, 'per_sheet': per_sheet, 'galat': daftar_galat, 'sheet_aktif': None, 'siswa_berhasil': siswa_berhasil,
         'dilewati': dilewati, 'status': 'selesai' if total else 'gagal', 'pesan': pesan, 'tahap': 'selesai' if total else 'memeriksa',
         'gagal_di': None if total else {'tahap': 'memeriksa', 'sheet': None, 'baris': None, 'nama': None},

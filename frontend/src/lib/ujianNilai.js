@@ -68,7 +68,9 @@ export function teksPosisiGagal(p) {
 export function pesanGalatUnggah(e, cadangan = 'Gagal mengunggah berkas nilai.') {
   const res = e?.response;
   if (!res) {
-    if (e?.code === 'ECONNABORTED') return 'Waktu tunggu habis sebelum server menjawab. Periksa koneksi lalu coba lagi.';
+    if (e?.bacaGagal) return e.message;
+    if (e?.code === 'ERR_CANCELED') return 'Unggahan dibatalkan.';
+    if (e?.code === 'ECONNABORTED') return `Waktu tunggu habis (${BATAS_UNGGAH_MS / 1000} detik) sebelum server menjawab. Periksa koneksi lalu coba lagi.`;
     return e?.request ? 'Tidak tersambung ke server (koneksi terputus atau diblokir). Periksa internet lalu coba lagi.' : (e?.message || cadangan);
   }
   const { status } = res;
@@ -173,15 +175,44 @@ export function validasiBerkasNilai(file) {
   return null;
 }
 
-/** Unggah berkas nilai UAS (satu jenjang, beberapa sheet kelas) -> { log_id, tiruan }; pantau lewat muatImpor. */
-export const imporNilai = (ujianId, { berkas, mapelId, mapelNama, jenjang, ulangDari }) => denganTiruan(
+// Batas waktu satu unggahan berkas (bukan proses impornya): lewat dari ini unggahan dibatalkan dengan pesan jelas.
+export const BATAS_UNGGAH_MS = 120000;
+const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+function keBase64(buf) {
+  const b = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return window.btoa(s);
+}
+
+/**
+ * Unggah berkas nilai UAS (satu jenjang, beberapa sheet kelas) -> { log_id, cadangan, tiruan }; pantau lewat muatImpor.
+ * Berkas dibaca ke memori lebih dulu (Chrome Android kadang membatalkan unggahan berkas dari WhatsApp/Drive saat dikirim).
+ * Batas waktu BATAS_UNGGAH_MS dan `signal` (AbortController) agar unggahan bisa dibatalkan. Bila unggahan multipart
+ * terputus tanpa jawaban server, diulang sekali lewat jalur cadangan JSON base64 (POST .../nilai/impor-json).
+ */
+export const imporNilai = (ujianId, { berkas, mapelId, mapelNama, jenjang, ulangDari, signal }) => denganTiruan(
   async () => {
-    const fd = new FormData();
-    fd.append('berkas', berkas);
-    fd.append('mapel_id', mapelId);
-    fd.append('jenjang', String(jenjang));
-    if (ulangDari) fd.append('ulang_dari', ulangDari); // unggah ulang: hanya baris yang dulu gagal yang diproses
-    return (await api.post(`/ujian/${ujianId}/nilai/impor`, fd, { headers: { 'Content-Type': 'multipart/form-data' } })).data;
+    let isi;
+    try {
+      isi = await berkas.arrayBuffer();
+    } catch {
+      throw Object.assign(new Error('Berkas tidak dapat dibaca dari perangkat. Simpan dulu berkas ke penyimpanan HP (mis. folder Download), lalu pilih lagi.'), { bacaGagal: true });
+    }
+    const opsi = { timeout: BATAS_UNGGAH_MS, signal };
+    try {
+      const fd = new FormData();
+      fd.append('berkas', new Blob([isi], { type: berkas.type || MIME_XLSX }), berkas.name);
+      fd.append('mapel_id', mapelId);
+      fd.append('jenjang', String(jenjang));
+      if (ulangDari) fd.append('ulang_dari', ulangDari); // unggah ulang: hanya baris yang dulu gagal yang diproses
+      return { ...(await api.post(`/ujian/${ujianId}/nilai/impor`, fd, { ...opsi, headers: { 'Content-Type': 'multipart/form-data' } })).data, cadangan: false };
+    } catch (e) {
+      if (e?.response || e?.code === 'ECONNABORTED' || e?.code === 'ERR_CANCELED' || signal?.aborted) throw e;
+      const body = { nama_berkas: berkas.name, isi_base64: keBase64(isi), mapel_id: mapelId, jenjang: Number(jenjang), ulang_dari: ulangDari || null };
+      return { ...(await api.post(`/ujian/${ujianId}/nilai/impor-json`, body, opsi)).data, cadangan: true };
+    }
   },
   () => {
     const id = `contoh-log-${Date.now()}`;
@@ -189,6 +220,9 @@ export const imporNilai = (ujianId, { berkas, mapelId, mapelNama, jenjang, ulang
     return { log_id: id };
   },
 );
+
+/** Hentikan impor yang masih 'proses' (mis. macet) -> ImporLog berstatus 'gagal' (baris yang sudah tersimpan tetap ada). */
+export const hentikanImpor = async (ujianId, logId) => (await api.post(`/ujian/${ujianId}/nilai/impor/${logId}/hentikan`)).data;
 
 /** Baris gagal -> berkas .xlsx daftar perbaikan (sheet, baris, nama, penyebab). */
 export async function berkasBarisGagal(log) {
