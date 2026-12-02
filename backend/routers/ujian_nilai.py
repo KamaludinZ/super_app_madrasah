@@ -3,6 +3,8 @@ dengan monitoring progres.
 
 Akses: admin serta ketua & sekretaris panitia ujian itu (menu 'nilai'). Hanya ujian UAS pada semester konteks lihat.
 """
+import base64
+import binascii
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional
 
@@ -22,8 +24,9 @@ from ujian_nilai_impor import jalankan_impor, lokasi_teks
 from ujian_nilai_xlsx import MAKS_BERKAS, buat_template_nilai, nama_berkas_template_nilai
 
 router = APIRouter(tags=["Ujian - Nilai UAS"])
-# Job impor memperbarui `diperbarui` paling lambat tiap 20 baris; tanpa aktivitas selama ini = job mati (server dimulai ulang).
-MACET_SETELAH = timedelta(minutes=10)
+# Job impor memperbarui `diperbarui` paling lambat tiap 20 baris (dan tiap 15 detik saat membaca berkas); tanpa aktivitas
+# selama ini = job mati (server dimulai ulang/redeploy) -> ditandai gagal agar bisa diunggah ulang.
+MACET_SETELAH = timedelta(minutes=5)
 
 
 def aktivitas_terakhir(doc: Dict[str, Any]) -> str:
@@ -116,11 +119,37 @@ async def unggah_impor_nilai(ujian_id: str, request: Request, latar: BackgroundT
     `ulang_dari` = id log impor sebelumnya (selesai, masih ada baris gagal, mapel & jenjang sama): UNGGAH ULANG HANYA
     BARIS GAGAL — siswa yang sudah berhasil pada log itu (dan unggah ulang sebelumnya) dilewati, sehingga nilai yang sudah
     masuk tidak tertimpa walau berkas perbaikan berisi semua baris."""
+    return await _mulai_impor(ujian_id, request, latar, user, berkas.filename or '', await berkas.read(MAKS_BERKAS + 1),
+                              mapel_id, jenjang, ulang_dari)
+
+
+class ImporJsonIn(BaseModel):
+    """Jalur cadangan unggah (berkas base64 dalam JSON) bila unggahan multipart dari browser HP terputus."""
+    nama_berkas: str = Field(..., min_length=1, max_length=200)
+    isi_base64: str = Field(..., min_length=1, max_length=(MAKS_BERKAS * 4) // 3 + 64)
+    mapel_id: str = Field(..., min_length=1, max_length=64)
+    jenjang: int = Field(..., ge=1, le=12)
+    ulang_dari: Optional[str] = Field(None, max_length=64)
+
+
+@router.post("/ujian/{ujian_id}/nilai/impor-json")
+async def unggah_impor_nilai_json(ujian_id: str, body: ImporJsonIn, request: Request, latar: BackgroundTasks,
+                                  user: Dict = Depends(get_current_user)):
+    """Sama dengan POST /ujian/{id}/nilai/impor, tetapi berkas dikirim sebagai base64 (jalur cadangan dari halaman)."""
+    isi = body.isi_base64.split(',', 1)[1] if body.isi_base64.startswith('data:') else body.isi_base64
+    try:
+        data = base64.b64decode(isi, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "Isi berkas tidak valid. Pilih ulang berkas .xlsx lalu coba lagi.")
+    return await _mulai_impor(ujian_id, request, latar, user, body.nama_berkas, data, body.mapel_id, body.jenjang, body.ulang_dari)
+
+
+async def _mulai_impor(ujian_id: str, request: Request, latar: BackgroundTasks, user: Dict[str, Any], nama_berkas: str, isi: bytes,
+                       mapel_id: str, jenjang: int, ulang_dari: Optional[str]) -> Dict[str, Any]:
     akses = await akses_nilai(user, ujian_id, tulis=True)
     ujian = akses['ujian']
-    if not (berkas.filename or '').lower().endswith('.xlsx'):
+    if not (nama_berkas or '').lower().endswith('.xlsx'):
         raise HTTPException(400, "Berkas harus .xlsx (template nilai UAS dari aplikasi)")
-    isi = await berkas.read(MAKS_BERKAS + 1)
     if not isi:
         raise HTTPException(400, "Berkas kosong")
     if len(isi) > MAKS_BERKAS:
@@ -157,7 +186,7 @@ async def unggah_impor_nilai(ujian_id: str, request: Request, latar: BackgroundT
     konteks = {'ujian_id': ujian_id, 'mapel_id': mapel_id, 'jenjang': jenjang, 'nama_mapel': nama_mapel,
                'kelas': kelas, 'siswa': siswa, 'lewati_siswa': lewati, 'rapor': await konteks_rapor(db, ujian),
                'oleh': {'id': user.get('id'), 'full_name': user.get('full_name'), 'username': user.get('username')}}
-    log = dokumen_log_impor(ujian_id, mapel, jenjang, (berkas.filename or 'nilai.xlsx')[:200], user,
+    log = dokumen_log_impor(ujian_id, mapel, jenjang, (nama_berkas or 'nilai.xlsx')[:200], user,
                             sebagai=peran_pengunggah(akses), ukuran=len(isi), ulang_dari=ulang_dari)
     await db[KOLEKSI_IMPOR_LOG].insert_one(dict(log))
     latar.add_task(jalankan_impor, db, log['id'], isi, konteks)
@@ -188,6 +217,35 @@ async def _tandai_macet(doc: Dict[str, Any]) -> Dict[str, Any]:
         await db[KOLEKSI_IMPOR_LOG].update_one({'id': doc['id'], 'status': 'proses'}, {'$set': ubah})
         doc = {**doc, **ubah}
     return doc
+
+
+@router.post("/ujian/{ujian_id}/nilai/impor/{log_id}/hentikan")
+async def hentikan_impor_nilai(ujian_id: str, log_id: str, request: Request, user: Dict = Depends(get_current_user)):
+    """Hentikan impor yang masih 'proses' (mis. terlihat macet). Status menjadi 'gagal' dengan keterangan siapa yang
+    menghentikan; job latar belakang berhenti pada pemeriksaan progres berikutnya tanpa menimpa status ini. Baris yang sudah
+    tersimpan tetap tersimpan; mapel & jenjang itu langsung dapat diunggah ulang. 409 bila impor sudah tidak berjalan."""
+    await akses_nilai(user, ujian_id, tulis=True, cek_kunci=False)
+    doc = await db[KOLEKSI_IMPOR_LOG].find_one({'id': log_id, 'ujian_id': ujian_id}, {'_id': 0, 'galat': 0, 'siswa_berhasil': 0})
+    if not doc:
+        raise HTTPException(404, "Riwayat impor tidak ditemukan pada ujian ini")
+    if doc.get('status') != 'proses':
+        raise HTTPException(409, "Impor ini sudah tidak berjalan (selesai atau gagal).")
+    waktu = sekarang_wib()
+    nama = user.get('full_name') or user.get('username') or 'pengguna'
+    ubah = {'status': 'gagal', 'selesai_pada': waktu.isoformat(), 'diperbarui': waktu.isoformat(), 'sheet_aktif': None,
+            'dihentikan_oleh': user.get('id'), 'galat_teknis': None,
+            'gagal_di': {'tahap': doc.get('tahap') or 'diterima', 'sheet': doc.get('sheet_aktif'), 'baris': None, 'nama': None},
+            'pesan': (f"Impor dihentikan manual oleh {nama} pada {waktu.strftime('%d/%m/%Y %H.%M')} WIB "
+                      f"(tahap {LABEL_TAHAP.get(doc.get('tahap') or 'diterima', doc.get('tahap') or '-').lower()}, "
+                      f"{doc.get('diproses') or 0}/{doc.get('total_baris') or 0} baris). Baris yang sudah berhasil tetap tersimpan; "
+                      "unggah ulang berkas untuk melanjutkan.")}
+    hasil = await db[KOLEKSI_IMPOR_LOG].update_one({'id': log_id, 'status': 'proses'}, {'$set': ubah})
+    if not getattr(hasil, 'matched_count', 1):
+        raise HTTPException(409, "Impor ini sudah tidak berjalan (selesai atau gagal).")
+    await log_audit(user, 'ujian_nilai_impor_hentikan', KOLEKSI_IMPOR_LOG, log_id,
+                    {'ujian_id': ujian_id, 'mapel_id': doc.get('mapel_id'), 'jenjang': doc.get('jenjang')}, request=request)
+    baru = await db[KOLEKSI_IMPOR_LOG].find_one({'id': log_id}, {'_id': 0})
+    return {**ringkas_log(baru, dengan_galat=True), 'persen': 100}
 
 
 @router.get("/ujian/{ujian_id}/nilai/impor")

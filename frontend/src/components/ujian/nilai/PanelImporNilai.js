@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { AlertTriangle, FileUp, Loader2, Upload } from 'lucide-react';
 import { imporNilai, pesanGalatUnggah, validasiBerkasNilai } from '@/lib/ujianNilai';
+import { StatusUnggah, useUnggahBerbatas } from '@/components/ujian/nilai/UnggahBerbatas';
 
 /**
  * Panel Impor Massal Nilai: unggah SATU berkas template berisi beberapa sheet kelas sekaligus untuk mapel & jenjang
@@ -15,24 +16,26 @@ export default function PanelImporNilai({ ujianId, mapel, jenjang, onMulai }) {
   const [berkas, setBerkas] = useState(null);
   const [galat, setGalat] = useState('');
   const [ditolak, setDitolak] = useState('');
-  const [proses, setProses] = useState(false);
+  const { proses, detik, jalankan, batal } = useUnggahBerbatas();
 
   const pilih = (f) => { setBerkas(f || null); setDitolak(''); setGalat(f ? (validasiBerkasNilai(f) || '') : ''); };
 
-  const unggah = async () => {
-    setProses(true);
+  const unggah = () => jalankan(async (signal) => {
     setDitolak('');
     try {
-      const h = await imporNilai(ujianId, { berkas, mapelId: mapel.id, mapelNama: mapel.nama, jenjang });
+      const h = await imporNilai(ujianId, { berkas, mapelId: mapel.id, mapelNama: mapel.nama, jenjang, signal });
       toast.success(`Berkas diterima — memproses nilai ${mapel.nama} kelas ${jenjang}${h.tiruan ? ' (contoh)' : ''}`);
+      if (h.cadangan) toast.info('Unggahan biasa terputus, berkas dikirim lewat jalur cadangan.');
       onMulai?.(h.log_id, { mapel_id: mapel.id, mapel_nama: mapel.nama, jenjang, berkas: berkas.name });
       setBerkas(null);
     } catch (e) {
+      if (e?.code === 'ERR_CANCELED') {
+        toast.info('Unggahan dibatalkan. Bila berkas sempat diterima server, impornya tetap tampil di Monitoring Impor.');
+        return;
+      }
       setDitolak(pesanGalatUnggah(e));
-    } finally {
-      setProses(false);
     }
-  };
+  });
 
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-4" data-testid="panel-impor-nilai">
@@ -51,6 +54,7 @@ export default function PanelImporNilai({ ujianId, mapel, jenjang, onMulai }) {
           {proses ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />} Impor
         </Button>
       </div>
+      {proses && <StatusUnggah detik={detik} onBatal={batal} testid="status-unggah-nilai" />}
       {galat && <p className="mt-2 text-xs text-rose-700" role="alert">{galat}</p>}
       {ditolak && (
         <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-900" role="alert" data-testid="galat-unggah-nilai">

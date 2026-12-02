@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, Info, Loader2, WifiOff, X, XCircle } from 'lucide-react';
-import { formatWIB } from '@/lib/datetime';
-import { TAHAP_IMPOR, labelTahap, muatImpor, persenProgres, pesanGalatUnggah, teksPosisiGagal } from '@/lib/ujianNilai';
+import { toast } from 'sonner';
+import { AlertTriangle, Check, CheckCircle2, Info, Loader2, OctagonX, WifiOff, X, XCircle } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { confirmDialog } from '@/components/ui/confirm-dialog';
+import { formatWIB, parseServerDate } from '@/lib/datetime';
+import { TAHAP_IMPOR, hentikanImpor, labelTahap, muatImpor, persenProgres, pesanGalatUnggah, teksPosisiGagal } from '@/lib/ujianNilai';
 import { BadgeStatusImpor } from '@/components/ujian/nilai/MonitoringImpor';
 
 function Batang({ diproses, total, gagal, label, kecil }) {
@@ -79,8 +82,14 @@ function KotakGagal({ log }) {
  * status 'proses' rincian dimuat ulang tiap 1,5 detik; bila pemuatan gagal ditampilkan alasannya dan dicoba lagi.
  * `onSelesai(log)` dipanggil sekali saat selesai/gagal.
  */
+// Tanpa aktivitas selama ini, panitia diberi tahu dan disarankan menghentikan impor (server otomatis menandai gagal
+// setelah 5 menit tanpa aktivitas — MACET_SETELAH di backend/routers/ujian_nilai.py).
+const DIAM_PERINGATAN_DETIK = 60;
+const MACET_OTOMATIS_MENIT = 5;
+
 export default function ProgresImpor({ ujianId, log: awal, onSelesai }) {
   const [log, setLog] = useState(awal);
+  const [menghentikan, setMenghentikan] = useState(false);
   const [galatMuat, setGalatMuat] = useState('');
   const sudah = useRef(false);
   useEffect(() => { setLog(awal); setGalatMuat(''); sudah.current = false; }, [awal]);
@@ -101,8 +110,28 @@ export default function ProgresImpor({ ujianId, log: awal, onSelesai }) {
     return () => clearTimeout(t);
   }, [log, ujianId, onSelesai]);
 
+  const hentikan = async () => {
+    const ok = await confirmDialog('Hentikan impor ini? Baris yang sudah tersimpan tetap ada, dan Anda bisa langsung mengunggah ulang berkas.',
+      { title: 'Hentikan impor nilai', confirmText: 'Ya, hentikan', cancelText: 'Lanjutkan menunggu' });
+    if (!ok) return;
+    setMenghentikan(true);
+    try {
+      const baru = await hentikanImpor(ujianId, log.id);
+      setLog(baru);
+      toast.success('Impor dihentikan. Silakan unggah ulang berkas.');
+      if (!sudah.current) { sudah.current = true; onSelesai?.(baru); }
+    } catch (e) {
+      toast.error(pesanGalatUnggah(e, 'Gagal menghentikan impor.'));
+      setLog((l) => ({ ...l }));
+    } finally {
+      setMenghentikan(false);
+    }
+  };
+
   if (!log) return null;
   const adaBaris = (log.total_baris || 0) > 0;
+  const aktivitas = parseServerDate(log.diperbarui || log.waktu);
+  const diam = log.status === 'proses' && aktivitas ? Math.max(0, Math.round((Date.now() - aktivitas.getTime()) / 1000)) : 0;
   return (
     <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4" data-testid="progres-impor" aria-live="polite">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -138,9 +167,24 @@ export default function ProgresImpor({ ujianId, log: awal, onSelesai }) {
         </>
       )}
       {log.status === 'proses' && (
-        <p className="flex items-center gap-2 text-xs text-slate-500">
-          <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> {labelTahap(log.tahap || 'diterima')}…
-          {log.diperbarui && <span>aktivitas terakhir {formatWIB(log.diperbarui, 'Time')} WIB</span>}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="flex items-center gap-2 text-xs text-slate-500">
+            <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" /> {labelTahap(log.tahap || 'diterima')}…
+            {log.diperbarui && <span>aktivitas terakhir {formatWIB(log.diperbarui, 'Time')} WIB</span>}
+          </p>
+          <Button type="button" size="sm" variant="outline" onClick={hentikan} disabled={menghentikan}
+            className="h-8 gap-1 border-rose-300 text-rose-700 hover:bg-rose-50 hover:text-rose-800" data-testid="btn-hentikan-impor">
+            {menghentikan ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <OctagonX className="h-3.5 w-3.5" />} Hentikan impor
+          </Button>
+        </div>
+      )}
+      {log.status === 'proses' && diam >= DIAM_PERINGATAN_DETIK && (
+        <p className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900" role="status" data-testid="peringatan-impor-diam">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            Tidak ada aktivitas selama {diam >= 120 ? `${Math.floor(diam / 60)} menit` : `${diam} detik`}. Bila tidak berlanjut, tekan
+            <strong> Hentikan impor</strong> lalu unggah ulang berkas. Server otomatis menandai impor gagal setelah {MACET_OTOMATIS_MENIT} menit tanpa aktivitas.
+          </span>
         </p>
       )}
       {log.status === 'selesai' && (
